@@ -7,17 +7,22 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
 jobs:
-  deploy:
+  # The build has no access to the webspace: npm and its install scripts never share a job with the password.
+  build:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     # Run inside a Debian 11 container to match the server environment (and fix GLIBC issues)
     container: node:20-bullseye
-
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
-
-      # No need for setup-node, we are inside node:20 container
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install dependencies
         run: npm ci
@@ -29,26 +34,81 @@ jobs:
         run: |
           npm run build
           cp plesk_entry.js .output/app.js
+          test -f .output/server/index.mjs
 
-      - name: Deploy via SCP (Password)
-        uses: appleboy/scp-action@v0.1.7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          host: ${{ secrets.SSH_HOST }}
-          username: ${{ secrets.SSH_USER }}
-          password: ${{ secrets.SSH_PASSWORD }}
-          port: 22
-          source: ".output/"
-          target: ${{ secrets.SSH_TARGET_DIR }}
-          rm: true
+          name: footyguess-output-${{ github.sha }}
+          path: .output/
+          retention-days: 1
+          include-hidden-files: true
 
-      - name: Post-Deployment Restart
-        uses: appleboy/ssh-action@v1.0.3
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      REMOTE: ${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }}
+      TARGET_DIR: ${{ secrets.SSH_TARGET_DIR }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          host: ${{ secrets.SSH_HOST }}
-          username: ${{ secrets.SSH_USER }}
-          password: ${{ secrets.SSH_PASSWORD }}
-          port: 22
-          script: |
-            mkdir -p ${{ secrets.SSH_TARGET_DIR }}/tmp
-            touch ${{ secrets.SSH_TARGET_DIR }}/tmp/restart.txt
-            echo "🚀 Deployment complete and restart triggered."
+          name: footyguess-output-${{ github.sha }}
+          path: .output/
+
+      # Plain ssh + sshpass instead of a marketplace action: the webspace login is a password (netcup offers no keys
+      # in its panel), so it must not be handed to third-party code behind a tag that can be moved.
+      - name: Set up SSH (password auth + host key)
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          DEPLOY_SSH_HOSTKEY: ${{ secrets.DEPLOY_SSH_HOSTKEY }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq sshpass
+          mkdir -p ~/.ssh
+          if [ -n "${DEPLOY_SSH_HOSTKEY:-}" ]; then
+            printf '%s\n' "$DEPLOY_SSH_HOSTKEY" > ~/.ssh/known_hosts_deploy
+            echo "Host key pinned from DEPLOY_SSH_HOSTKEY."
+          else
+            ssh-keyscan -t ed25519,rsa "$SSH_HOST" > ~/.ssh/known_hosts_deploy 2>/dev/null
+            echo "::warning::DEPLOY_SSH_HOSTKEY is not set, so this deploy trusts the key ssh-keyscan just fetched. Pin it: run ssh-keyscan -t ed25519 on the host name and store the output line as the secret DEPLOY_SSH_HOSTKEY."
+          fi
+          chmod 600 ~/.ssh/known_hosts_deploy
+
+      # The build is uploaded as .output.new next to the running .output and swapped in with two renames, so the
+      # app is never a half-written tree. Only .output is replaced: the earlier scp step removed the whole target
+      # directory before every upload. The outgoing build stays as .output.prev.
+      - name: Upload the build next to the running one
+        env:
+          SSHPASS: ${{ secrets.SSH_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -f .output/server/index.mjs && test -f .output/app.js
+          SSH_OPTS="-o UserKnownHostsFile=$HOME/.ssh/known_hosts_deploy -o StrictHostKeyChecking=yes -o PubkeyAuthentication=no -o Compression=yes"
+          T="${TARGET_DIR%/}"
+          # sshpass -e takes the password from $SSHPASS; -p would show it in the process list.
+          # shellcheck disable=SC2086
+          sshpass -e ssh $SSH_OPTS "$REMOTE" "rm -rf '$T/.output.new' && mkdir -p '$T/.output.new'"
+          # pipefail matters: without it a failing tar would be hidden by a successful ssh.
+          # shellcheck disable=SC2086
+          tar cf - -C .output . | sshpass -e ssh $SSH_OPTS "$REMOTE" "tar xf - -C '$T/.output.new'"
+
+      - name: Swap in the build and restart Passenger
+        env:
+          SSHPASS: ${{ secrets.SSH_PASSWORD }}
+        run: |
+          set -euo pipefail
+          SSH_OPTS="-o UserKnownHostsFile=$HOME/.ssh/known_hosts_deploy -o StrictHostKeyChecking=yes -o PubkeyAuthentication=no"
+          # shellcheck disable=SC2086
+          sshpass -e ssh $SSH_OPTS "$REMOTE" sh -s "$TARGET_DIR" <<'REMOTE_SCRIPT'
+          set -eu
+          cd "${1%/}"
+          test -f .output.new/server/index.mjs && test -f .output.new/app.js
+          rm -rf .output.prev
+          if [ -e .output ]; then mv .output .output.prev; fi
+          mv .output.new .output
+          mkdir -p tmp
+          touch tmp/restart.txt
+          echo "Deployed and restart triggered; the previous build is in .output.prev"
+          REMOTE_SCRIPT
