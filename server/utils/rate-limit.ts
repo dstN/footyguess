@@ -1,4 +1,5 @@
 import { createError, H3Event } from "h3";
+import { pickClientIp } from "./client-ip";
 
 /** Configuration options for rate limiting */
 type RateLimitOptions = {
@@ -21,23 +22,13 @@ const CLEANUP_INTERVAL = 60_000; // Clean up every minute
 let lastCleanup = Date.now();
 
 /**
- * Extract client IP address from request.
- * Checks X-Forwarded-For header first (for proxied requests),
- * falls back to socket.remoteAddress.
- *
- * @param event - H3 event from request handler
- * @returns Client IP address or "unknown"
- *
- * @example
- * const ip = getClientIp(event);
- * // Returns: "192.168.1.100" or "2001:db8::1"
+ * Client IP for rate limiting: the X-Forwarded-For entry our own proxy appended
+ * (see pickClientIp), never the first one, which the caller chooses.
  */
 function getClientIp(event: H3Event) {
   const forwarded = event.node.req.headers["x-forwarded-for"];
-  if (typeof forwarded === "string" && forwarded.length > 0) {
-    return forwarded.split(",")[0]?.trim() || "unknown";
-  }
-  return event.node.req.socket.remoteAddress || "unknown";
+  const header = Array.isArray(forwarded) ? forwarded.join(",") : forwarded;
+  return pickClientIp(header, event.node.req.socket.remoteAddress);
 }
 
 /**
