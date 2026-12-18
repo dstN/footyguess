@@ -16,7 +16,8 @@
 
 <script setup lang="ts">
 import type { ToasterProps } from "@nuxt/ui";
+import { MAINTENANCE } from "~/utils/maintenance";
 
-const isMaintenance = ref(true);
+const isMaintenance = ref(MAINTENANCE);
 const toaster: ToasterProps = { position: "top-right", expand: false };
 </script>
